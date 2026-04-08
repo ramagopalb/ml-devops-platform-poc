@@ -1,0 +1,233 @@
+name: ML DevOps Platform CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  PROJECT_ID:      ${{ secrets.GCP_PROJECT_ID }}
+  GKE_CLUSTER:     ml-platform-dev
+  GKE_REGION:      europe-west2
+  IMAGE:           gcr.io/${{ secrets.GCP_PROJECT_ID }}/inference-api
+  NAMESPACE:       ml-serving
+  DEPLOYMENT_NAME: inference-api
+
+jobs:
+  # ─── Job 1: Lint ────────────────────────────────────────────────
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Python lint
+        run: |
+          pip install ruff
+          ruff check platform/ tests/
+          ruff format --check platform/ tests/
+
+      - name: Terraform format check
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.7.x"
+
+      - run: terraform fmt -check -recursive terraform/
+
+  # ─── Job 2: Security Scan ───────────────────────────────────────
+  security-scan:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    needs: lint
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image for scanning
+        run: |
+          docker build -t $IMAGE:${{ github.sha }} \
+            --label "git-sha=${{ github.sha }}" \
+            --label "build-date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            -f platform/Dockerfile platform/
+        continue-on-error: true
+
+      - name: Trivy container scan (CRITICAL + HIGH = fail)
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: "${{ env.IMAGE }}:${{ github.sha }}"
+          format: sarif
+          output: trivy-container.sarif
+          severity: CRITICAL,HIGH
+          exit-code: 1
+
+      - name: tfsec IaC scan
+        uses: aquasecurity/tfsec-action@v1.0.3
+        with:
+          working_directory: terraform/
+          format: sarif
+          soft_fail: false
+
+      - name: Upload SARIF results
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: trivy-container.sarif
+
+  # ─── Job 3: Unit Tests ──────────────────────────────────────────
+  test:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    needs: lint
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install pytest
+
+      - name: Run tests
+        run: pytest tests/ -v --tb=short
+
+  # ─── Job 4: Terraform Plan (PRs only) ───────────────────────────
+  terraform-plan:
+    name: Terraform Plan
+    runs-on: ubuntu-latest
+    needs: [security-scan, test]
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.7.x"
+
+      - name: Terraform Init
+        run: terraform init
+        working-directory: terraform/environments/dev
+
+      - name: Terraform Plan
+        run: terraform plan -no-color -out=tfplan
+        working-directory: terraform/environments/dev
+
+      - name: Post plan to PR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const plan = require('child_process')
+              .execSync('terraform show -no-color tfplan', { cwd: 'terraform/environments/dev' })
+              .toString();
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: `## Terraform Plan\n\`\`\`\n${plan.slice(0, 60000)}\n\`\`\``
+            });
+
+  # ─── Job 5: Deploy (main only) ──────────────────────────────────
+  deploy:
+    name: Deploy to GKE
+    runs-on: ubuntu-latest
+    needs: [security-scan, test]
+    if: github.ref == 'refs/heads/main'
+    environment: dev
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Push image to Artifact Registry
+        run: |
+          gcloud auth configure-docker gcr.io
+          docker build -t $IMAGE:${{ github.sha }} platform/
+          docker push $IMAGE:${{ github.sha }}
+          docker tag $IMAGE:${{ github.sha }} $IMAGE:latest
+          docker push $IMAGE:latest
+
+      - name: Get GKE credentials
+        run: |
+          gcloud container clusters get-credentials $GKE_CLUSTER \
+            --region $GKE_REGION --project $PROJECT_ID
+
+      - name: Terraform Apply
+        run: |
+          terraform init
+          terraform apply -auto-approve \
+            -var="model_image=$IMAGE:${{ github.sha }}"
+        working-directory: terraform/environments/dev
+
+      - name: Helm deploy model server
+        run: |
+          helm upgrade --install $DEPLOYMENT_NAME helm/model-server \
+            --namespace $NAMESPACE \
+            --set image.tag=${{ github.sha }} \
+            --set image.repository=$IMAGE \
+            --set environment=dev \
+            --atomic --timeout 5m
+
+      - name: Wait for rollout
+        run: |
+          kubectl rollout status deployment/$DEPLOYMENT_NAME \
+            -n $NAMESPACE --timeout=3m
+
+  # ─── Job 6: Smoke Test ──────────────────────────────────────────
+  smoke-test:
+    name: Smoke Test
+    runs-on: ubuntu-latest
+    needs: deploy
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Get GKE credentials
+        run: |
+          gcloud container clusters get-credentials $GKE_CLUSTER \
+            --region $GKE_REGION --project $PROJECT_ID
+
+      - name: Model API health check
+        run: |
+          SVC_IP=$(kubectl get svc $DEPLOYMENT_NAME -n $NAMESPACE \
+            -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+            --max-time 10 "http://$SVC_IP:8080/health")
+          if [ "$STATUS" != "200" ]; then
+            echo "Health check failed: HTTP $STATUS — triggering rollback"
+            helm rollback $DEPLOYMENT_NAME --namespace $NAMESPACE
+            exit 1
+          fi
+          echo "Health check passed: HTTP $STATUS"
+
+      - name: Verify Prometheus metrics scraped
+        run: |
+          PROM_POD=$(kubectl get pods -n monitoring -l app=prometheus \
+            -o jsonpath='{.items[0].metadata.name}')
+          RESULT=$(kubectl exec -n monitoring $PROM_POD -- \
+            wget -qO- "localhost:9090/api/v1/query?query=up{job=\"$DEPLOYMENT_NAME\"}" \
+            | python3 -c "import sys,json; d=json.load(sys.stdin); \
+              print('ok' if d['data']['result'] else 'no-data')")
+          if [ "$RESULT" != "ok" ]; then
+            echo "Prometheus not scraping $DEPLOYMENT_NAME — check ServiceMonitor"
+            exit 1
+          fi
+          echo "Prometheus scraping confirmed"
